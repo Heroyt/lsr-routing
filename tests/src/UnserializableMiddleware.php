@@ -12,7 +12,10 @@ use RuntimeException;
 
 final class UnserializableMiddleware implements MiddlewareInterface
 {
+    public static int $serializeAttempts = 0;
+
     public function __serialize(): array {
+        self::$serializeAttempts++;
         throw new RuntimeException('This middleware cannot be serialized.');
     }
 

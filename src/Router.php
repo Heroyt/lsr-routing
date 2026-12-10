@@ -956,6 +956,11 @@ class Router
         if ($this->compiledRouteCache?->autoCompile !== true) {
             return;
         }
+        // A previous automatic compilation failed (see CompiledRouteCache::compile()). Retrying on every
+        // request repeats the whole encode and serialization only to fail again.
+        if (is_file($this->compiledRouteCache->file . '.failed')) {
+            return;
+        }
         try {
             $this->compiledRouteCache->compile($this);
         } catch (RouteCacheCompilationException) {

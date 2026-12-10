@@ -36,6 +36,8 @@ use UnexpectedValueException;
 final class CompiledRouteCache
 {
     private const int FORMAT_VERSION = 4;
+    /** Suffix of the file recording a failed compilation; Router::setup() checks for it before compiling. */
+    private const string FAILURE_SUFFIX = '.failed';
 
     /**
      * @param string[] $routeSources
@@ -52,6 +54,7 @@ final class CompiledRouteCache
 
     public function load(Router $router): bool {
         if ( ! is_file($this->file)) {
+            $this->forgetStaleFailure();
             return false;
         }
 
@@ -70,10 +73,25 @@ final class CompiledRouteCache
         }
     }
 
+    /**
+     * Compile the router's live route graph into the cache file.
+     *
+     * A failure is recorded next to the cache file (`<file>.failed`), so Router::setup() stops retrying the
+     * automatic compilation on every request. A successful compile or clear() removes the record; with
+     * checkTimestamps, a change of the route sources removes it too.
+     */
     public function compile(Router $router): void {
-        $data = $this->encode($router);
-        $contents = "<?php\n\ndeclare(strict_types=1);\n\nreturn " . var_export($data, true) . ";\n";
-        $this->writeAtomically($contents);
+        try {
+            $data = $this->encode($router);
+            $contents = "<?php\n\ndeclare(strict_types=1);\n\nreturn " . var_export($data, true) . ";\n";
+            $this->writeAtomically($contents);
+        } catch (RouteCacheCompilationException $exception) {
+            $this->recordFailure($exception);
+            throw $exception;
+        }
+        if (is_file($this->file . self::FAILURE_SUFFIX)) {
+            @unlink($this->file . self::FAILURE_SUFFIX);
+        }
     }
 
     public function clear(): void {
@@ -90,7 +108,7 @@ final class CompiledRouteCache
         }
 
         try {
-            foreach ([$this->file, $this->file . '.tmp'] as $file) {
+            foreach ([$this->file, $this->file . '.tmp', $this->file . self::FAILURE_SUFFIX] as $file) {
                 if (is_file($file) && ! unlink($file)) {
                     throw new RouteCacheCompilationException(sprintf('Unable to remove route cache file "%s".', $file));
                 }
@@ -101,6 +119,43 @@ final class CompiledRouteCache
         } finally {
             flock($lock, LOCK_UN);
             fclose($lock);
+        }
+    }
+
+    private function recordFailure(RouteCacheCompilationException $exception): void {
+        if ( ! is_dir(dirname($this->file))) {
+            return;
+        }
+        $record = [
+            'version' => self::FORMAT_VERSION,
+            'manifest' => $this->checkTimestamps ? $this->createSourceManifest() : null,
+            'error' => $exception->getMessage(),
+        ];
+        $marker = $this->file . self::FAILURE_SUFFIX;
+        @file_put_contents($marker, "<?php\n\ndeclare(strict_types=1);\n\nreturn " . var_export($record, true) . ";\n", LOCK_EX);
+        if (function_exists('opcache_invalidate')) {
+            @opcache_invalidate($marker, true);
+        }
+    }
+
+    /**
+     * Drop a failure record that no longer describes the current route sources or cache format.
+     */
+    private function forgetStaleFailure(): void {
+        $marker = $this->file . self::FAILURE_SUFFIX;
+        if ( ! is_file($marker)) {
+            return;
+        }
+        try {
+            $record = require $marker;
+            $stale = ! is_array($record)
+                || ($record['version'] ?? null) !== self::FORMAT_VERSION
+                || ($this->checkTimestamps && ($record['manifest'] ?? null) !== $this->createSourceManifest());
+        } catch (Throwable) {
+            $stale = true;
+        }
+        if ($stale) {
+            @unlink($marker);
         }
     }
 

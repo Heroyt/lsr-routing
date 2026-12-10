@@ -12,6 +12,7 @@ use Lsr\Core\Routing\Router;
 use Lsr\Core\Routing\ServiceReference;
 use Lsr\Core\Routing\Tests\Mockup\NamedMiddleware;
 use Lsr\Core\Routing\Tests\Mockup\NamedValidator;
+use Lsr\Core\Routing\Tests\Mockup\UnserializableMiddleware;
 use Lsr\Enums\RequestMethod;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
@@ -147,10 +148,60 @@ final class CompiledRouteCacheTest extends TestCase
         $router->compileCache();
     }
 
+    public function test_failed_automatic_compilation_is_not_retried_on_every_setup(): void {
+        $source = ROOT . 'routes/unserializable-routes.php';
+        $cacheFile = $this->temporaryFile('unserializable-retry.php');
+        $this->temporaryPaths[] = $cacheFile . '.failed';
+        $cache = new CompiledRouteCache($cacheFile, routeSources: [$source]);
+        UnserializableMiddleware::$serializeAttempts = 0;
+
+        (new Router([$source], compiledRouteCache: $cache))->setup();
+        $router = new Router([$source], compiledRouteCache: $cache);
+        $router->setup();
+
+        self::assertSame(1, UnserializableMiddleware::$serializeAttempts);
+        self::assertNotNull($router->getRouteByName('unserializable'));
+        self::assertFileDoesNotExist($cacheFile);
+
+        $cache->clear();
+        (new Router([$source], compiledRouteCache: $cache))->setup();
+        self::assertSame(2, UnserializableMiddleware::$serializeAttempts, 'clear() must allow a new attempt.');
+
+        try {
+            $router->compileCache();
+            self::fail('An explicit compilation must still report the failure.');
+        } catch (RouteCacheCompilationException) {
+        }
+        self::assertSame(3, UnserializableMiddleware::$serializeAttempts, 'Explicit compilation must not be skipped.');
+    }
+
+    public function test_failed_compilation_is_retried_after_route_sources_change(): void {
+        $directory = $this->temporaryDirectory();
+        $source = $directory . '/routes.php';
+        $this->temporaryPaths[] = $source;
+        copy(ROOT . 'routes/unserializable-routes.php', $source);
+        $cacheFile = $directory . '/routes.php.cache';
+        $this->temporaryPaths[] = $cacheFile . '.lock';
+        $this->temporaryPaths[] = $cacheFile . '.failed';
+        $this->temporaryPaths[] = $cacheFile;
+        $cache = new CompiledRouteCache($cacheFile, checkTimestamps: true, routeSources: [$source]);
+        UnserializableMiddleware::$serializeAttempts = 0;
+
+        (new Router([$source], compiledRouteCache: $cache))->setup();
+        (new Router([$source], compiledRouteCache: $cache))->setup();
+        self::assertSame(1, UnserializableMiddleware::$serializeAttempts);
+
+        touch($source, time() + 10);
+        clearstatcache();
+        (new Router([$source], compiledRouteCache: $cache))->setup();
+        self::assertSame(2, UnserializableMiddleware::$serializeAttempts);
+    }
+
     private function temporaryFile(string $name): string {
         $directory = $this->temporaryDirectory();
         $file = $directory . '/' . $name;
         $this->temporaryPaths[] = $file . '.lock';
+        $this->temporaryPaths[] = $file . '.failed';
         $this->temporaryPaths[] = $file;
         return $file;
     }
