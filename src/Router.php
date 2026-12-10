@@ -36,6 +36,7 @@ use ReflectionClass;
 use ReflectionException;
 use RegexIterator;
 use RuntimeException;
+use Throwable;
 
 class Router
 {
@@ -66,6 +67,10 @@ class Router
     /** @var array<int,RouteGroup> */
     private array $routeGroups = [];
     private bool $middlewareGroupsResolved = false;
+    /** @var array<string,list<string>> Sources of route modules not loaded yet, by lowercase URL prefix. */
+    private static array $pendingRouteModules = [];
+    /** Router that loads the pending route modules; Router::getRoute() is static. */
+    private static ?Router $routeModuleOwner = null;
 
     /**
      * Sitemap discovery defaults to opt-in. Set sitemapDefaultIncluded to true
@@ -75,6 +80,8 @@ class Router
      *
      * @param string[] $routeFiles
      * @param string[] $controllers
+     * @param array<array-key,string|string[]> $routeModules Route files or directories loaded only for requests whose
+     *                                                   first URL segment is the key (see README, "Route modules").
      */
     public function __construct(
         private readonly array $routeFiles = [],
@@ -82,6 +89,7 @@ class Router
         private readonly ?CompiledRouteCache $compiledRouteCache = null,
         private readonly ?ServiceResolverInterface $serviceResolver = null,
         private readonly bool $sitemapDefaultIncluded = false,
+        private readonly array $routeModules = [],
     ) {
     }
 
@@ -177,6 +185,7 @@ class Router
 
     /** @return Generator<int,Route> */
     private function sitemapCandidates(): Generator {
+        self::$routeModuleOwner?->loadAllRouteModules();
         foreach ($this->ownedRoutes as $route) {
             if (
                 $route->getMethod() === RequestMethod::GET
@@ -264,6 +273,7 @@ class Router
 
     /** @return array<array-key,array<string,RouteNode>> */
     public function getDomainRoutes(): array {
+        self::$routeModuleOwner?->loadAllRouteModules();
         if (self::$pendingDomainOwners !== []) {
             throw new LogicException('Resolve domain declarations before reading the domain route tables.');
         }
@@ -272,6 +282,7 @@ class Router
 
     /** @return array<array-key,string> */
     public function getDomainAliases(): array {
+        self::$routeModuleOwner?->loadAllRouteModules();
         return $this->domainAliases;
     }
 
@@ -324,6 +335,7 @@ class Router
      * @return array<int,Route>
      */
     public function getOwnedRoutes(): array {
+        self::$routeModuleOwner?->loadAllRouteModules();
         return $this->ownedRoutes;
     }
 
@@ -332,6 +344,7 @@ class Router
      * @return array<string,RouteNode>
      */
     public function getAvailableRoutes(): array {
+        self::$routeModuleOwner?->loadAllRouteModules();
         return self::$availableRoutes;
     }
 
@@ -340,6 +353,7 @@ class Router
      * @return array<string,RouteInterface>
      */
     public function getNamedRoutes(): array {
+        self::$routeModuleOwner?->loadAllRouteModules();
         return self::$namedRoutes;
     }
 
@@ -361,10 +375,15 @@ class Router
 
     /**
      * Resolve all middleware group references and DI-controlled route dependencies.
+     *
+     * @param array<int,Route>|null      $routes routes to resolve; all owned routes by default
+     * @param array<int,RouteGroup>|null $groups groups to resolve; all tracked groups by default
      */
-    private function resolveRouteDependencies(): void {
+    private function resolveRouteDependencies(?array $routes = null, ?array $groups = null): void {
+        $routes ??= $this->ownedRoutes;
+        $groups ??= $this->routeGroups;
         $missing = [];
-        foreach ($this->ownedRoutes as $route) {
+        foreach ($routes as $route) {
             $definitions = $route->getMiddlewareDefinitions();
             if ($definitions === []) {
                 continue;
@@ -375,7 +394,7 @@ class Router
                 $missing,
             );
         }
-        foreach ($this->routeGroups as $group) {
+        foreach ($groups as $group) {
             $this->collectMissingMiddlewareGroups(
                 $group->getMiddlewareDefinitions(),
                 'group /' . ltrim($group->getPath(), '/'),
@@ -390,12 +409,12 @@ class Router
             throw new MiddlewareGroupNotFoundException($missing);
         }
 
-        foreach ($this->routeGroups as $group) {
+        foreach ($groups as $group) {
             $group->replaceMiddlewareDefinitions(
                 $this->expandMiddlewareGroups($group->getMiddlewareDefinitions()),
             );
         }
-        foreach ($this->ownedRoutes as $route) {
+        foreach ($routes as $route) {
             $this->materializeRouteDependencies($route);
         }
         $this->middlewareGroupsResolved = true;
@@ -580,6 +599,23 @@ class Router
      * @throws MethodNotAllowedException
      */
     public static function getRoute(RequestMethod $type, array $path, array &$params = [], ?array $routes = null, ?string $host = null): ?RouteInterface {
+        if ($routes === null && self::$pendingRouteModules !== []) {
+            foreach ($path as $part) {
+                if ($part === '') {
+                    continue;
+                }
+                if ($type === RequestMethod::OPTIONS && $part === self::ASTERISK_ROUTE) {
+                    // The Allow header of "OPTIONS *" lists the methods of every route.
+                    self::$routeModuleOwner?->loadAllRouteModules();
+                } else {
+                    $prefix = strtolower($part);
+                    if (isset(self::$pendingRouteModules[$prefix])) {
+                        self::$routeModuleOwner?->loadRouteModule($prefix);
+                    }
+                }
+                break;
+            }
+        }
         if ($routes === null && $host !== null && $host !== '') {
             if (self::$pendingDomainOwners !== []) {
                 throw new LogicException('Resolve domain declarations before matching a request host.');
@@ -1001,19 +1037,7 @@ class Router
      * @throws ReflectionException
      */
     public function loadRoutes(): array {
-        // Setup route files
-        $routeFiles = [];
-        foreach ($this->routeFiles as $file) {
-            if (is_dir($file)) {
-                $files = glob(trailingSlashIt($file) . '*.php');
-                if (is_array($files)) {
-                    $routeFiles[] = $files;
-                }
-            } elseif (file_exists($file)) {
-                $routeFiles[] = [$file];
-            }
-        }
-        $routeFiles = array_merge(...$routeFiles);
+        $routeFiles = $this->collectRouteFiles($this->routeFiles);
 
         // Load from controllers
         $controllerFiles = [];
@@ -1032,7 +1056,126 @@ class Router
 
         $this->resolveRouteDependencies();
         $this->resolveDomains();
+        $this->deferRouteModules();
         return [self::$availableRoutes, self::$namedRoutes];
+    }
+
+    /**
+     * @param array<array-key,string> $sources route files and directories of route files
+     * @return list<string>
+     */
+    private function collectRouteFiles(array $sources): array {
+        $routeFiles = [];
+        foreach ($sources as $file) {
+            if (is_dir($file)) {
+                $files = glob(trailingSlashIt($file) . '*.php');
+                if (is_array($files)) {
+                    $routeFiles[] = $files;
+                }
+            } elseif (file_exists($file)) {
+                $routeFiles[] = [$file];
+            }
+        }
+        return array_merge(...$routeFiles);
+    }
+
+    /**
+     * Register the configured route modules for loading on demand. Nothing is read from disk here.
+     */
+    private function deferRouteModules(): void {
+        self::$pendingRouteModules = [];
+        foreach ($this->routeModules as $prefix => $sources) {
+            $key = strtolower(trim((string) $prefix, '/'));
+            if ($key === '' || str_contains($key, '/') || str_contains($key, '{') || str_contains($key, '[')) {
+                throw new InvalidArgumentException(
+                    sprintf('Route module prefix "%s" must be a single static URL segment.', $prefix),
+                );
+            }
+            self::$pendingRouteModules[$key] = [...(self::$pendingRouteModules[$key] ?? []), ...array_values((array) $sources)];
+        }
+        self::$routeModuleOwner = self::$pendingRouteModules === [] ? null : $this;
+    }
+
+    /**
+     * Load one route module. Its routes are resolved like routes from the base route files.
+     *
+     * A module that fails to load (a route outside the prefix, a duplicate route, a service that cannot be built)
+     * is rolled back and stays pending: none of its routes is served, and the next request retries it.
+     *
+     * @throws LogicException when a module route does not start with the module prefix
+     */
+    private function loadRouteModule(string $prefix): void {
+        $sources = self::$pendingRouteModules[$prefix] ?? null;
+        if ($sources === null) {
+            return;
+        }
+        unset(self::$pendingRouteModules[$prefix]);
+
+        $availableRoutes = self::$availableRoutes;
+        $namedRoutes = self::$namedRoutes;
+        $domainRoutes = self::$domainRoutes;
+        $pendingDomainOwners = self::$pendingDomainOwners;
+        $ownedRoutes = $this->ownedRoutes;
+        $routeGroups = $this->routeGroups;
+        $middlewareGroups = $this->middlewareGroups;
+        $domainAliases = $this->domainAliases;
+        $pendingDomainRoutes = $this->pendingDomainRoutes;
+        // Reopen declarations for the module files, as for the base route files. Without an owner, name
+        // lookups inside the module files (e.g. duplicate checks) do not pull in the other modules.
+        self::$routeModuleOwner = null;
+        $this->middlewareGroupsResolved = false;
+        $this->domainsResolved = false;
+        try {
+            foreach ($this->collectRouteFiles($sources) as $file) {
+                require $file;
+            }
+            $routes = array_diff_key($this->ownedRoutes, $ownedRoutes);
+            foreach ($routes as $route) {
+                $path = $route->getPath();
+                if (strtolower((string) reset($path)) !== $prefix) {
+                    throw new LogicException(
+                        sprintf(
+                            'Route "%s" is declared in route module "%s" but does not start with /%s.',
+                            $route->getReadable(),
+                            $prefix,
+                            $prefix,
+                        ),
+                    );
+                }
+            }
+            $this->resolveRouteDependencies($routes, array_diff_key($this->routeGroups, $routeGroups));
+            $this->resolveDomains();
+        } catch (Throwable $exception) {
+            // Unregistering also removes the routes from parameter nodes shared with routes loaded before;
+            // restoring the arrays drops the rest.
+            foreach (array_diff_key($this->ownedRoutes, $ownedRoutes) as $route) {
+                $this->unregister($route);
+            }
+            self::$availableRoutes = $availableRoutes;
+            self::$namedRoutes = $namedRoutes;
+            self::$domainRoutes = $domainRoutes;
+            self::$pendingDomainOwners = $pendingDomainOwners;
+            $this->ownedRoutes = $ownedRoutes;
+            $this->routeGroups = $routeGroups;
+            $this->middlewareGroups = $middlewareGroups;
+            $this->domainAliases = $domainAliases;
+            $this->pendingDomainRoutes = $pendingDomainRoutes;
+            $this->middlewareGroupsResolved = true;
+            $this->domainsResolved = true;
+            self::$pendingRouteModules[$prefix] = $sources;
+            throw $exception;
+        } finally {
+            self::$routeModuleOwner = self::$pendingRouteModules === [] ? null : $this;
+        }
+    }
+
+    /**
+     * Load every pending route module (name lookups that miss, full route listings, cache compilation).
+     */
+    private function loadAllRouteModules(): void {
+        foreach (array_keys(self::$pendingRouteModules) as $prefix) {
+            $this->loadRouteModule($prefix);
+        }
     }
 
     /**
@@ -1246,7 +1389,12 @@ class Router
      * @return RouteInterface|null
      */
     public function getRouteByName(string $name): ?RouteInterface {
-        return self::$namedRoutes[$name] ?? null;
+        $route = self::$namedRoutes[$name] ?? null;
+        if ($route === null && self::$routeModuleOwner !== null) {
+            self::$routeModuleOwner->loadAllRouteModules();
+            $route = self::$namedRoutes[$name] ?? null;
+        }
+        return $route;
     }
 
     /**
@@ -1306,6 +1454,8 @@ class Router
         $this->domainAliases = [];
         $this->pendingDomainRoutes = [];
         $this->domainsResolved = false;
+        self::$pendingRouteModules = [];
+        self::$routeModuleOwner = null;
     }
 
     /**
@@ -1315,8 +1465,9 @@ class Router
      * @param list<Route>                  $routes
      * @param array<array-key,array<string,RouteNode>> $domainRoutes
      * @param array<array-key,string> $domainAliases
+     * @param bool $attachRoutes false when the routes attach themselves later (lazy compiled routes call setRouter() when initialized)
      */
-    public function restoreCompiledRoutes(array $availableRoutes, array $namedRoutes, array $routes, array $domainRoutes = [], array $domainAliases = []): void {
+    public function restoreCompiledRoutes(array $availableRoutes, array $namedRoutes, array $routes, array $domainRoutes = [], array $domainAliases = [], bool $attachRoutes = true): void {
         self::$availableRoutes = $availableRoutes;
         self::$namedRoutes = $namedRoutes;
         $this->middlewareGroups = [];
@@ -1328,9 +1479,13 @@ class Router
         $this->domainAliases = $domainAliases;
         $this->pendingDomainRoutes = [];
         $this->domainsResolved = true;
+        self::$pendingRouteModules = [];
+        self::$routeModuleOwner = null;
         foreach ($routes as $route) {
             $this->ownedRoutes[spl_object_id($route)] = $route;
-            $route->setRouter($this);
+            if ($attachRoutes) {
+                $route->setRouter($this);
+            }
         }
     }
 

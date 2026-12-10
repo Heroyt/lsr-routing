@@ -661,4 +661,12 @@ class Route implements LocalizableRouteInterface, DomainRouteInterface
         $this->locale = $locale;
         $this->localizedRoutes = $localizedRoutes;
     }
+
+    /**
+     * @internal Set the path of a route rebuilt from the compiled cache (see Route::create()).
+     */
+    public function restoreCompiledPath(string $pathString): void {
+        $this->path = array_filter(explode('/', $pathString));
+        $this->readablePath = $pathString;
+    }
 }

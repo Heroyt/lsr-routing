@@ -21,6 +21,7 @@ use Lsr\Interfaces\RouteInterface;
 use Psr\Http\Server\MiddlewareInterface;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
+use ReflectionClass;
 use RegexIterator;
 use SplObjectStorage;
 use Throwable;
@@ -51,6 +52,10 @@ final class CompiledRouteCache
     private const string FAILURE_SUFFIX = '.failed';
     /** Sitemap export of a route without sitemap declarations (SitemapDefinition::export() key order). */
     private const array UNDECLARED_SITEMAP = ['included' => null, 'name' => null, 'priority' => null, 'changefreq' => null];
+    /** @var array<class-string<Route>,ReflectionClass<Route>> */
+    private static array $ghostFactories = [];
+    /** @var array<string,true>|null */
+    private static ?array $methodValues = null;
 
     /**
      * @param string[] $routeSources
@@ -62,6 +67,7 @@ final class CompiledRouteCache
         public readonly bool $checkTimestamps = false,
         private readonly array $routeSources = [],
         private readonly array $controllerSources = [],
+        public readonly bool $lazyRoutes = true,
     ) {
     }
 
@@ -475,122 +481,45 @@ final class CompiledRouteCache
     }
 
     /**
+     * Rebuild the router from compiled data.
+     *
+     * Every route is created as a lazy ghost (PHP 8.4 lazy objects): the matcher tree, named routes and route
+     * relations hold the final objects, but a route's state is rebuilt only when it is first used (matched,
+     * linked, inspected). Routes with parameter validators are initialized right away, because the matcher
+     * needs their validators. With $lazyRoutes disabled every route is initialized before load() returns.
+     * Route definitions are validated up front in both modes, so a malformed cache never replaces live routes.
+     *
      * @param array<array-key,mixed> $data
      */
     private function hydrate(Router $router, array $data): void {
         $objects = $this->unserializeObjectPool($data['objects'] ?? null);
         $definitions = $this->decodeRouteDefinitions($data['routes'] ?? null);
+        $routeDomains = $this->validateRouteDefinitions($definitions, $objects);
 
         /** @var array<int,Route> $routes */
         $routes = [];
-        $remaining = $definitions;
-        while ($remaining !== []) {
-            $progress = false;
-            foreach ($remaining as $id => $definition) {
-                $type = $definition['type'] ?? null;
-                $method = RequestMethod::from($this->decodeString($definition['method'] ?? ''));
-                $path = $this->decodeString($definition['path'] ?? '');
-
-                if ($type === 'route') {
-                    $route = Route::create($method, $path, $this->decodeHandler($definition['handler'] ?? null, $objects));
-                } elseif ($type === 'localized') {
-                    $parentId = $definition['parent'] ?? null;
-                    if ( ! is_int($parentId) || ! isset($routes[$parentId])) {
-                        continue;
-                    }
-                    $route = LocalizedRoute::createLocalized(
-                        $method,
-                        $path,
-                        $this->decodeString($definition['locale'] ?? ''),
-                        $routes[$parentId],
-                    );
-                } elseif ($type === 'alias') {
-                    $targetId = $definition['redirectTo'] ?? null;
-                    if ( ! is_int($targetId) || ! isset($routes[$targetId])) {
-                        continue;
-                    }
-                    $route = AliasRoute::createAlias($method, $path, $routes[$targetId]);
-                } else {
-                    throw new UnexpectedValueException('Unknown compiled route type.');
-                }
-
-                $route->setName($this->decodeString($definition['name'] ?? ''));
-                $domain = isset($definition['domain']) ? $this->decodeDomain($definition['domain']) : null;
-                if ($route instanceof LocalizedRoute) {
-                    if ($domain !== $route->parent->getDomain()) {
-                        throw new UnexpectedValueException('A compiled localized route domain differs from its parent.');
-                    }
-                } else {
-                    $route->restoreDomain($domain);
-                }
-                if ( ! $route instanceof LocalizedRoute) {
-                    $metadata = $definition['meta'] ?? [];
-                    if ( ! is_array($metadata)) {
-                        throw new UnexpectedValueException('Compiled route metadata is invalid.');
-                    }
-                    if ($metadata !== []) { // A route without metadata already reports [].
-                        $route->restoreMeta($metadata);
-                    }
-                }
-                if ( ! $route instanceof LocalizedRoute && ! $route instanceof AliasRoute) {
-                    $sitemap = $definition['sitemap'] ?? self::UNDECLARED_SITEMAP;
-                    if ( ! is_array($sitemap)) {
-                        throw new UnexpectedValueException('Compiled sitemap metadata is invalid.');
-                    }
-                    // A route without sitemap declarations exports only nulls; a fresh definition is identical.
-                    if ($sitemap !== self::UNDECLARED_SITEMAP) {
-                        $route->restoreSitemapDefinition($sitemap);
-                    }
-                }
-                foreach ($this->decodeArray($definition['middleware'] ?? []) as $dependency) {
-                    $route->middleware($this->decodeDependency($dependency, $objects, $router, MiddlewareInterface::class));
-                }
-                foreach ($this->decodeArray($definition['validators'] ?? []) as $name => $validators) {
-                    $name = (string) $name;
-                    if ($name === '') {
-                        throw new UnexpectedValueException('A compiled route parameter name must not be empty.');
-                    }
-                    foreach ($this->decodeArray($validators) as $dependency) {
-                        $route->param(
-                            $name,
-                            $this->decodeDependency(
-                                $dependency,
-                                $objects,
-                                $router,
-                                RouteParamValidatorInterface::class,
-                            ),
-                        );
-                    }
-                }
-                $routes[$id] = $route;
-                unset($remaining[$id]);
-                $progress = true;
-            }
-            if ( ! $progress) {
-                throw new UnexpectedValueException('Compiled route relationships contain an unresolved cycle.');
-            }
-        }
-
+        /** @var array<int,int> $idsByObject route ID by spl_object_id() of its ghost */
+        $idsByObject = [];
+        $initializer = function (Route $route) use (&$idsByObject, &$routes, $definitions, $routeDomains, $objects, $router): void {
+            $id = $idsByObject[spl_object_id($route)];
+            $this->initializeRoute($route, $definitions[$id], $routes, $routeDomains[$id], $objects, $router);
+        };
+        $eager = [];
         foreach ($definitions as $id => $definition) {
-            $localized = [];
-            foreach ($this->decodeArray($definition['localized'] ?? []) as $locale => $localizedId) {
-                if ( ! is_int($localizedId) || ! isset($routes[$localizedId])) {
-                    throw new UnexpectedValueException('A compiled localized route reference is invalid.');
-                }
-                $localized[(string) $locale] = $routes[$localizedId];
+            $class = match ($definition['type']) {
+                'localized' => LocalizedRoute::class,
+                'alias' => AliasRoute::class,
+                default => Route::class,
+            };
+            self::$ghostFactories[$class] ??= new ReflectionClass($class);
+            $route = self::$ghostFactories[$class]->newLazyGhost($initializer);
+            $idsByObject[spl_object_id($route)] = $id;
+            $routes[$id] = $route;
+            if ( ! $this->lazyRoutes || ! empty($definition['validators'])) {
+                $eager[] = $id;
             }
-            $locale = isset($definition['locale']) && is_string($definition['locale']) ? $definition['locale'] : null;
-            $route = $routes[$id];
-            if ($localized === [] && $route->localizedRoutes === [] && $route->locale === $locale) {
-                continue; // Already in the restored state; most routes have no localization.
-            }
-            $route->restoreLocalization($locale, $localized);
         }
 
-        $routeDomains = [];
-        foreach ($routes as $id => $route) {
-            $routeDomains[$id] = $route->getDomain();
-        }
         $tree = $this->decodeBranch($data['tree'] ?? null, $routes, $routeDomains, null);
         $domainTrees = [];
         foreach ($this->decodeArray($data['domainTrees'] ?? null) as $domain => $definition) {
@@ -614,7 +543,221 @@ final class CompiledRouteCache
         }
 
         ksort($routes);
-        $router->restoreCompiledRoutes($tree, $named, array_values($routes), $domainTrees, $domainAliases);
+        $router->restoreCompiledRoutes($tree, $named, array_values($routes), $domainTrees, $domainAliases, attachRoutes: false);
+        try {
+            foreach ($eager as $id) {
+                self::$ghostFactories[$routes[$id]::class]->initializeLazyObject($routes[$id]);
+            }
+        } catch (Throwable $exception) {
+            // Leave no half-restored routes behind; Router::setup() falls back to the live sources.
+            $router->unregisterAll();
+            throw $exception;
+        }
+    }
+
+    /**
+     * Lazy-ghost initializer body: rebuild one route exactly as the eager hydration did and attach it.
+     *
+     * @param array<array-key,mixed> $definition validated by validateRouteDefinitions()
+     * @param array<int,Route>       $routes
+     * @param list<object>           $objects
+     */
+    private function initializeRoute(
+        Route $route,
+        array $definition,
+        array $routes,
+        ?string $domain,
+        array $objects,
+        Router $router,
+    ): void {
+        $method = RequestMethod::from($this->decodeString($definition['method'] ?? ''));
+        if ($route instanceof LocalizedRoute) {
+            $parentId = $definition['parent'] ?? null;
+            assert(is_int($parentId)); // validated by validateRouteDefinitions()
+            $route->__construct($method, $this->decodeString($definition['locale'] ?? ''), $routes[$parentId]);
+        } elseif ($route instanceof AliasRoute) {
+            $targetId = $definition['redirectTo'] ?? null;
+            assert(is_int($targetId)); // validated by validateRouteDefinitions()
+            $route->__construct($method, $routes[$targetId]);
+        } else {
+            // Same handler types as Route::create().
+            /** @phpstan-ignore argument.type */
+            $route->__construct($method, $this->decodeHandler($definition['handler'] ?? null, $objects));
+        }
+        $route->restoreCompiledPath($this->decodeString($definition['path'] ?? ''));
+        $route->setName($this->decodeString($definition['name'] ?? ''));
+        if ( ! $route instanceof LocalizedRoute) {
+            $route->restoreDomain($domain);
+            $metadata = $definition['meta'] ?? [];
+            if (is_array($metadata) && $metadata !== []) { // A route without metadata already reports [].
+                $route->restoreMeta($metadata);
+            }
+        }
+        if ( ! $route instanceof LocalizedRoute && ! $route instanceof AliasRoute) {
+            $sitemap = $definition['sitemap'] ?? self::UNDECLARED_SITEMAP;
+            // A route without sitemap declarations exports only nulls; a fresh definition is identical.
+            if (is_array($sitemap) && $sitemap !== self::UNDECLARED_SITEMAP) {
+                $route->restoreSitemapDefinition($sitemap);
+            }
+        }
+        foreach ($this->decodeArray($definition['middleware'] ?? []) as $dependency) {
+            $route->middleware($this->decodeDependency($dependency, $objects, $router, MiddlewareInterface::class));
+        }
+        foreach ($this->decodeArray($definition['validators'] ?? []) as $name => $validators) {
+            $name = (string) $name;
+            assert($name !== '');
+            foreach ($this->decodeArray($validators) as $dependency) {
+                $route->param($name, $this->decodeDependency($dependency, $objects, $router, RouteParamValidatorInterface::class));
+            }
+        }
+        $localized = [];
+        foreach ($this->decodeArray($definition['localized'] ?? []) as $locale => $localizedId) {
+            assert(is_int($localizedId)); // validated by validateRouteDefinitions()
+            $localized[(string) $locale] = $routes[$localizedId];
+        }
+        $locale = isset($definition['locale']) && is_string($definition['locale']) ? $definition['locale'] : null;
+        if ($localized !== [] || $route->localizedRoutes !== [] || $route->locale !== $locale) {
+            $route->restoreLocalization($locale, $localized);
+        }
+        $route->setRouter($router);
+    }
+
+    /**
+     * Validate the structure of every route definition without building routes or resolving services.
+     *
+     * @param array<int,array<array-key,mixed>> $definitions
+     * @param list<object>                      $objects
+     * @return array<int,?string> domain of each route, by route ID
+     */
+    private function validateRouteDefinitions(array $definitions, array $objects): array {
+        $domains = [];
+        $methods = self::$methodValues ??= array_fill_keys(array_map(static fn (RequestMethod $m) => $m->value, RequestMethod::cases()), true);
+        foreach ($definitions as $id => $definition) {
+            $type = $definition['type'] ?? null;
+            if ($type !== 'route' && $type !== 'localized' && $type !== 'alias') {
+                throw new UnexpectedValueException('Unknown compiled route type.');
+            }
+            $method = $definition['method'] ?? null;
+            if ( ! is_string($method) || ! isset($methods[$method])) {
+                throw new UnexpectedValueException('A compiled route method is invalid.');
+            }
+            if (
+                ! is_string($definition['path'] ?? null)
+                || ! is_string($definition['name'] ?? '')
+                || ( ! is_string($definition['locale'] ?? '') && $definition['locale'] !== null)
+            ) {
+                throw new UnexpectedValueException('A compiled route field must be a string.');
+            }
+            $domains[$id] = isset($definition['domain']) ? $this->decodeDomain($definition['domain']) : null;
+            if ($type === 'route') {
+                $handler = $definition['handler'] ?? null;
+                // Fast path for the common [Controller::class, 'method'] handler.
+                if (
+                    ! is_array($handler)
+                    || ($handler['type'] ?? null) !== 'class_method'
+                    || ! is_string($handler['class'] ?? null)
+                    || $handler['class'] === ''
+                    || ! is_string($handler['method'] ?? null)
+                ) {
+                    $this->validateHandler($handler, $objects);
+                }
+            } else {
+                $reference = $definition[$type === 'localized' ? 'parent' : 'redirectTo'] ?? null;
+                if ( ! is_int($reference) || ! isset($definitions[$reference]) || $reference === $id) {
+                    throw new UnexpectedValueException('A compiled route relationship is invalid.');
+                }
+                if ($type === 'localized' && ! is_string($definition['locale'] ?? null)) {
+                    throw new UnexpectedValueException('A compiled localized route locale is invalid.');
+                }
+            }
+            if (isset($definition['middleware'])) {
+                foreach ($this->decodeArray($definition['middleware']) as $dependency) {
+                    $this->validateDependency($dependency, $objects, MiddlewareInterface::class);
+                }
+            }
+            if (isset($definition['validators'])) {
+                foreach ($this->decodeArray($definition['validators']) as $name => $validators) {
+                    if ((string) $name === '') {
+                        throw new UnexpectedValueException('A compiled route parameter name must not be empty.');
+                    }
+                    foreach ($this->decodeArray($validators) as $dependency) {
+                        $this->validateDependency($dependency, $objects, RouteParamValidatorInterface::class);
+                    }
+                }
+            }
+            if (isset($definition['localized'])) {
+                foreach ($this->decodeArray($definition['localized']) as $localizedId) {
+                    if ( ! is_int($localizedId) || ! isset($definitions[$localizedId])) {
+                        throw new UnexpectedValueException('A compiled localized route reference is invalid.');
+                    }
+                }
+            }
+            if (isset($definition['meta']) && ! is_array($definition['meta'])) {
+                throw new UnexpectedValueException('Compiled route metadata is invalid.');
+            }
+            if (isset($definition['sitemap']) && ! is_array($definition['sitemap'])) {
+                throw new UnexpectedValueException('Compiled sitemap metadata is invalid.');
+            }
+        }
+
+        // Parent and alias chains must end in a plain route; a localized route shares its parent's domain.
+        $count = count($definitions);
+        foreach ($definitions as $id => $definition) {
+            $current = $definition;
+            for ($steps = 0; $current['type'] !== 'route'; $steps++) {
+                if ($steps >= $count) {
+                    throw new UnexpectedValueException('Compiled route relationships contain an unresolved cycle.');
+                }
+                /** @var int $next validated above */
+                $next = $current[$current['type'] === 'localized' ? 'parent' : 'redirectTo'];
+                $current = $definitions[$next];
+            }
+            if ($definition['type'] === 'localized') {
+                /** @var int $parentId validated above */
+                $parentId = $definition['parent'];
+                if ($domains[$id] !== $domains[$parentId]) {
+                    throw new UnexpectedValueException('A compiled localized route domain differs from its parent.');
+                }
+            }
+        }
+        return $domains;
+    }
+
+    /**
+     * @param list<object> $objects
+     */
+    private function validateHandler(mixed $definition, array $objects): void {
+        if ( ! is_array($definition)) {
+            throw new UnexpectedValueException('A compiled route handler is invalid.');
+        }
+        match ($definition['type'] ?? null) {
+            'callable' => $this->decodeCallableString($definition['value'] ?? null),
+            'class_method' => [$this->decodeClassString($definition['class'] ?? null), $this->decodeString($definition['method'] ?? '')],
+            'object_method' => [$this->decodeObjectDependency($definition['object'] ?? null, $objects), $this->decodeString($definition['method'] ?? '')],
+            'closure' => $this->decodeObjectDependency($definition['dependency'] ?? null, $objects) instanceof SerializableClosure
+                ?: throw new UnexpectedValueException('A compiled closure handler has an invalid object.'),
+            default => throw new UnexpectedValueException('Unknown compiled route handler type.'),
+        };
+    }
+
+    /**
+     * @param list<object> $objects
+     * @param class-string $expectedType
+     */
+    private function validateDependency(mixed $definition, array $objects, string $expectedType): void {
+        if ( ! is_array($definition)) {
+            throw new UnexpectedValueException('A compiled route dependency is invalid.');
+        }
+        if (($definition['type'] ?? null) === 'service') {
+            $this->decodeString($definition['id'] ?? null);
+            return;
+        }
+        $object = $this->decodeObjectDependency($definition, $objects);
+        if ( ! $object instanceof $expectedType) {
+            throw new UnexpectedValueException(
+                sprintf('A compiled route dependency must implement %s; got %s.', $expectedType, $object::class),
+            );
+        }
     }
 
     private function decodeDomain(mixed $value): string {
