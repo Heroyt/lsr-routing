@@ -365,8 +365,12 @@ class Router
     private function resolveRouteDependencies(): void {
         $missing = [];
         foreach ($this->ownedRoutes as $route) {
+            $definitions = $route->getMiddlewareDefinitions();
+            if ($definitions === []) {
+                continue;
+            }
             $this->collectMissingMiddlewareGroups(
-                $route->getMiddlewareDefinitions(),
+                $definitions,
                 $route->getMethod()->value . ' /' . implode('/', $route->getPath()),
                 $missing,
             );
@@ -401,7 +405,13 @@ class Router
      * @internal
      */
     public function materializeRouteDependencies(Route $route): void {
-        $definitions = $this->expandMiddlewareGroups($route->getMiddlewareDefinitions());
+        $middlewareDefinitions = $route->getMiddlewareDefinitions();
+        $validatorDefinitions = $route->getParamValidatorDefinitions();
+        if ($middlewareDefinitions === [] && $validatorDefinitions === []) {
+            // Nothing to expand, resolve or attach; the route's resolved lists are already empty.
+            return;
+        }
+        $definitions = $this->expandMiddlewareGroups($middlewareDefinitions);
         $resolvedDefinitions = [];
         $resolvedMiddleware = [];
         foreach ($definitions as $definition) {
@@ -418,7 +428,7 @@ class Router
 
         $resolvedValidatorDefinitions = [];
         $resolvedValidators = [];
-        foreach ($route->getParamValidatorDefinitions() as $name => $validators) {
+        foreach ($validatorDefinitions as $name => $validators) {
             foreach ($validators as $definition) {
                 $validator = $definition instanceof ServiceReference
                     ? $this->resolveServiceReference($definition, RouteParamValidatorInterface::class)
@@ -602,17 +612,18 @@ class Router
                 continue;
             }
 
-            // Get all parameter parts available for the current path
-            $paramRoutes = array_filter(
-                $routes,
-                static fn ($node) => $node instanceof RouteParameter,
-            );
+            // Get all parameter parts available for the current path (no closure per segment)
+            $paramRoutes = [];
+            foreach ($routes as $node) {
+                if ($node instanceof RouteParameter) {
+                    $paramRoutes[] = $node;
+                }
+            }
             $paramRouteCount = count($paramRoutes);
 
             // Exactly one available parameter found
             if ($paramRouteCount === 1) {
-                $key = array_key_first($paramRoutes);
-                $paramRoute = $paramRoutes[$key];
+                $paramRoute = $paramRoutes[0];
 
                 $name = $paramRoute->name;
 
@@ -676,11 +687,10 @@ class Router
         /** @var array<string, RouteNode> $routes */
 
         // Check optional parameters at the end of the path
-        $optionalParams = array_filter(
-            $routes,
-            static fn ($node) => $node instanceof RouteParameter && $node->optional,
-        );
-        foreach ($optionalParams as $paramRoutes) {
+        foreach ($routes as $paramRoutes) {
+            if ( ! $paramRoutes instanceof RouteParameter || ! $paramRoutes->optional) {
+                continue;
+            }
             // No need to validate, because only the default value is used, and we assume it is valid.
             try {
                 $route = self::tryOptionalParam($type, [], $params, $paramRoutes, null, $counter);
@@ -1171,7 +1181,10 @@ class Router
         $type = $route->getMethod();
         // Walk through the path and create a nested array structure
         foreach ($route->getPath() as $name) {
-            $isParam = preg_match('/' . self::ANY_PARAM_REGEX . '/', $name, $matches) > 0;
+            // Parameters always contain "{" or "["; plain segments skip the regex.
+            $matches = [];
+            $isParam = (str_contains($name, '{') || str_contains($name, '['))
+                && preg_match('/' . self::ANY_PARAM_REGEX . '/', $name, $matches) > 0;
             $paramName = $matches['name'] ?? '';
             if (empty($paramName)) {
                 $paramName = $matches['optname'] ?? '';

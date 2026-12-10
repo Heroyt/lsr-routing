@@ -104,7 +104,8 @@ class Route implements LocalizableRouteInterface, DomainRouteInterface
     public static function create(RequestMethod $type, string $pathString, callable|array $handler): Route {
         /** @phpstan-ignore argument.type */
         $route = new self($type, $handler);
-        $route->path = array_filter(explode('/', $pathString), static fn (string $part) => ! empty($part));
+        // array_filter() without a callback drops the same parts as ! empty(): "" and "0".
+        $route->path = array_filter(explode('/', $pathString));
         $route->readablePath = $pathString;
         return $route;
     }
