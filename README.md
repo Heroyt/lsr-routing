@@ -46,8 +46,9 @@ Route tables are process-wide static state. For application-owned route sources,
 Register `Lsr\Core\Routing\DI\RoutingExtension` in the application's Nette DI configuration. Its [schema and service definitions](src/DI/RoutingExtension.php) expose:
 
 - `routeFiles`: PHP files or directories containing route declarations. Route files are included in router instance scope and can register through `$this`.
+- `routeModules`: route files loaded on demand by URL prefix; see [Route modules](#route-modules).
 - `controllers`: controller files or directories scanned for route attributes from [`Attributes`](src/Attributes).
-- `cache.file`, `cache.autoCompile`, `cache.checkTimestamps` and `cache.commands`: compiled cache configuration. Timestamp checking defaults to `false`, so plan explicit cache invalidation/recompilation when deploying changed routes. The default cache file is `TMP_DIR . 'routes.php'`, or a `routes.php` file under the system temporary directory's `lsr` subdirectory when `TMP_DIR` is not defined.
+- `cache.file`, `cache.autoCompile`, `cache.checkTimestamps`, `cache.lazyRoutes` and `cache.commands`: compiled cache configuration. Timestamp checking defaults to `false`, so plan explicit cache invalidation/recompilation when deploying changed routes. The default cache file is `TMP_DIR . 'routes.php'`, or a `routes.php` file under the system temporary directory's `lsr` subdirectory when `TMP_DIR` is not defined.
 
   When automatic compilation fails (for example, a route middleware holds a dependency that cannot be serialized), the router keeps serving the live route graph and records the failure in `<cache.file>.failed`. Later requests skip the compilation attempt instead of repeating it on every request. The record is removed by a successful compilation, by `clear()` (the cache clean command), and, with `cache.checkTimestamps`, when a route source changes. An explicit compilation (the cache compile command) always runs and reports the error.
 - `sitemap.defaultIncluded`: whether routes are included in sitemap discovery by default; it defaults to `false`. Route metadata and sitemap declarations are discovery information, not access control. See [`Sitemap`](src/Sitemap).
@@ -55,6 +56,28 @@ Register `Lsr\Core\Routing\DI\RoutingExtension` in the application's Nette DI co
 Middleware can be attached to routes/groups. Named middleware groups and `serviceRef()` allow service-backed middleware; the DI extension supplies a Nette service resolver. Resolve configured route dependencies through `setup()` before dispatch. See [`RouteGroup`](src/RouteGroup.php) and [`NetteServiceResolver`](src/DI/NetteServiceResolver.php) for integration contracts.
 
 `RouteGroup::param()` keeps service-reference validation deferred for built-in `Route` instances. If a custom group supplies another `RouteInterface` implementation, it resolves service references before calling that route's validator-only `param()` contract; raw references are not forwarded as validators. The base interface is unchanged.
+
+### Lazy compiled routes
+
+Since 0.6, routes restored from the compiled cache are PHP 8.4 lazy objects (`cache.lazyRoutes`, default `true`). The matcher tree and named routes hold the final route objects, but each route rebuilds its handler, metadata, middleware and DI services only when it is first used, so a request pays only for the routes it matches or links to. Routes with parameter validators are initialized during setup, because matching needs their validators.
+
+Reading a route's state (any method or property, `serialize()`, `var_export()`, `json_encode()`, `clone`, `==`) initializes it; identity (`===`, `spl_object_id()`) does not, and `var_dump()` or `print_r()` show an uninitialized lazy object. Middleware and validator services of a lazy route are resolved from the container on its first use rather than in `setup()`, so a missing service surfaces when the route is used. The cache file is still validated as a whole during `setup()`; a malformed cache falls back to the live route sources. Set `cache.lazyRoutes: false` to initialize every route during `setup()`, as in 0.5.
+
+### Route modules
+
+Without the compiled cache, `setup()` includes every route file on every request. `routeModules` maps a URL prefix (one static path segment) to route files or directories that are included only when needed:
+
+```neon
+routing:
+    routeFiles:
+        - %appDir%/routes/web.php
+    routeModules:
+        admin: %appDir%/routes/admin.php
+        api:
+            - %appDir%/routes/api
+```
+
+A module is loaded when a request path starts with its prefix (`/admin/...`), when `getRouteByName()` misses (all pending modules are loaded, then the lookup is repeated), and when the full route set is read: compilation of the cache, sitemap discovery, `getAvailableRoutes()`, `getNamedRoutes()` and the domain tables. The compiled cache always contains every module. Every route of a module must start with the module prefix; a route outside it would never be reachable and throws a `LogicException` when the module loads. Module files may use middleware groups and domains declared in `routeFiles`. The public static `Router::$availableRoutes` and `Router::$namedRoutes` hold only the loaded routes. The `Router` constructor takes the same map as its `routeModules` argument.
 
 ## Exact-host routing
 
