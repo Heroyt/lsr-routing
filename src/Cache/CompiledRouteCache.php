@@ -30,12 +30,23 @@ use UnexpectedValueException;
  * @phpstan-type CompiledDependency array{type:'service',id:string}|array{type:'object',id:int}
  * @phpstan-type CompiledHandler array{type:'callable',value:string}|array{type:'class_method',class:class-string,method:string}|array{type:'object_method',object:CompiledDependency,method:string}|array{type:'closure',dependency:CompiledDependency}
  * @phpstan-import-type SitemapDefinitionData from SitemapDefinition
- * @phpstan-type CompiledRouteDefinition array{type:'route'|'localized'|'alias',method:string,path:string,name:string,locale:?string,domain:?string,middleware:list<CompiledDependency>,validators:array<non-empty-string,list<CompiledDependency>>,localized:array<string,int>,sitemap:SitemapDefinitionData|null,meta:array<string,mixed>|null,parent?:int,redirectTo?:int,handler?:CompiledHandler}
+ * @phpstan-type CompiledRouteDefinition array{type:'route'|'localized'|'alias',method:string,path:string,name?:string,locale?:?string,domain?:?string,middleware?:list<CompiledDependency>,validators?:array<non-empty-string,list<CompiledDependency>>,localized?:array<string,int>,sitemap?:SitemapDefinitionData|null,meta?:array<string,mixed>|null,parent?:int,redirectTo?:int,handler?:CompiledHandler}
  * @phpstan-type CompiledRoutes array{version:int,manifest:array<string,int|null>,tree:array<array-key,mixed>,domainTrees:array<array-key,array<array-key,mixed>>,domainAliases:array<array-key,string>,routes:array<int,CompiledRouteDefinition>,named:array<string,int>,objects:string}
  */
 final class CompiledRouteCache
 {
-    private const int FORMAT_VERSION = 5;
+    private const int FORMAT_VERSION = 6;
+    /** Route definition fields omitted from the compiled file when they hold these values. */
+    private const array DEFINITION_DEFAULTS = [
+        'name' => '',
+        'locale' => null,
+        'domain' => null,
+        'middleware' => [],
+        'validators' => [],
+        'localized' => [],
+        'meta' => [],
+        'sitemap' => self::UNDECLARED_SITEMAP,
+    ];
     /** Suffix of the file recording a failed compilation; Router::setup() checks for it before compiling. */
     private const string FAILURE_SUFFIX = '.failed';
     /** Sitemap export of a route without sitemap declarations (SitemapDefinition::export() key order). */
@@ -281,6 +292,12 @@ final class CompiledRouteCache
             foreach ($route->localizedRoutes as $locale => $localizedRoute) {
                 $definition['localized'][$locale] = $registerRoute($localizedRoute);
             }
+            // Omit fields that hold their default value; hydrate() reads them with the same defaults.
+            foreach (self::DEFINITION_DEFAULTS as $field => $default) {
+                if (array_key_exists($field, $definition) && $definition[$field] === $default) {
+                    unset($definition[$field]);
+                }
+            }
             $routeData[$id] = $definition;
         }
 
@@ -498,10 +515,7 @@ final class CompiledRouteCache
                 }
 
                 $route->setName($this->decodeString($definition['name'] ?? ''));
-                if ( ! array_key_exists('domain', $definition)) {
-                    throw new UnexpectedValueException('Compiled route domain is missing.');
-                }
-                $domain = $definition['domain'] === null ? null : $this->decodeDomain($definition['domain']);
+                $domain = isset($definition['domain']) ? $this->decodeDomain($definition['domain']) : null;
                 if ($route instanceof LocalizedRoute) {
                     if ($domain !== $route->parent->getDomain()) {
                         throw new UnexpectedValueException('A compiled localized route domain differs from its parent.');
@@ -510,18 +524,18 @@ final class CompiledRouteCache
                     $route->restoreDomain($domain);
                 }
                 if ( ! $route instanceof LocalizedRoute) {
-                    $metadata = $definition['meta'] ?? null;
+                    $metadata = $definition['meta'] ?? [];
                     if ( ! is_array($metadata)) {
-                        throw new UnexpectedValueException('Compiled route metadata is missing.');
+                        throw new UnexpectedValueException('Compiled route metadata is invalid.');
                     }
                     if ($metadata !== []) { // A route without metadata already reports [].
                         $route->restoreMeta($metadata);
                     }
                 }
                 if ( ! $route instanceof LocalizedRoute && ! $route instanceof AliasRoute) {
-                    $sitemap = $definition['sitemap'] ?? null;
+                    $sitemap = $definition['sitemap'] ?? self::UNDECLARED_SITEMAP;
                     if ( ! is_array($sitemap)) {
-                        throw new UnexpectedValueException('Compiled sitemap metadata is missing.');
+                        throw new UnexpectedValueException('Compiled sitemap metadata is invalid.');
                     }
                     // A route without sitemap declarations exports only nulls; a fresh definition is identical.
                     if ($sitemap !== self::UNDECLARED_SITEMAP) {

@@ -101,8 +101,9 @@ final class CompiledDomainRouteCacheTest extends TestCase
             case 'leaked-unrestricted-tree':
                 $data['tree'] = $data['domainTrees']['primary.example'];
                 break;
-            case 'missing-route-domain':
-                unset($data['routes'][0]['domain']);
+            case 'wrong-route-domain':
+                // An omitted domain means "no domain"; a different domain must still be rejected.
+                $data['routes'][0]['domain'] = isset($data['routes'][0]['domain']) ? 'secondary.example' : 'primary.example';
                 break;
             case 'invalid-alias-target':
                 $data['domainAliases']['primary'] = 'primary.example:443';
@@ -153,7 +154,7 @@ final class CompiledDomainRouteCacheTest extends TestCase
             'invalid-host',
             'cross-host-tree',
             'leaked-unrestricted-tree',
-            'missing-route-domain',
+            'wrong-route-domain',
             'invalid-alias-target',
             'missing-alias-map',
             'invalid-route-reference',
