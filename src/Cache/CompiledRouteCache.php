@@ -31,13 +31,15 @@ use UnexpectedValueException;
  * @phpstan-type CompiledHandler array{type:'callable',value:string}|array{type:'class_method',class:class-string,method:string}|array{type:'object_method',object:CompiledDependency,method:string}|array{type:'closure',dependency:CompiledDependency}
  * @phpstan-import-type SitemapDefinitionData from SitemapDefinition
  * @phpstan-type CompiledRouteDefinition array{type:'route'|'localized'|'alias',method:string,path:string,name:string,locale:?string,domain:?string,middleware:list<CompiledDependency>,validators:array<non-empty-string,list<CompiledDependency>>,localized:array<string,int>,sitemap:SitemapDefinitionData|null,meta:array<string,mixed>|null,parent?:int,redirectTo?:int,handler?:CompiledHandler}
- * @phpstan-type CompiledRoutes array{version:int,manifest:array<string,int|null>,tree:array<string,mixed>,domainTrees:array<array-key,array<string,mixed>>,domainAliases:array<array-key,string>,routes:array<int,CompiledRouteDefinition>,named:array<string,int>,objects:string}
+ * @phpstan-type CompiledRoutes array{version:int,manifest:array<string,int|null>,tree:array<array-key,mixed>,domainTrees:array<array-key,array<array-key,mixed>>,domainAliases:array<array-key,string>,routes:array<int,CompiledRouteDefinition>,named:array<string,int>,objects:string}
  */
 final class CompiledRouteCache
 {
-    private const int FORMAT_VERSION = 4;
+    private const int FORMAT_VERSION = 5;
     /** Suffix of the file recording a failed compilation; Router::setup() checks for it before compiling. */
     private const string FAILURE_SUFFIX = '.failed';
+    /** Sitemap export of a route without sitemap declarations (SitemapDefinition::export() key order). */
+    private const array UNDECLARED_SITEMAP = ['included' => null, 'name' => null, 'priority' => null, 'changefreq' => null];
 
     /**
      * @param string[] $routeSources
@@ -195,10 +197,10 @@ final class CompiledRouteCache
             return $id;
         };
 
-        $tree = $this->encodeNode($router->getAvailableRoutes(), $registerRoute);
+        $tree = $this->encodeBranch($router->getAvailableRoutes(), $registerRoute);
         $domainTrees = [];
         foreach ($router->getDomainRoutes() as $domain => $domainTree) {
-            $domainTrees[$domain] = $this->encodeNode($domainTree, $registerRoute);
+            $domainTrees[$domain] = $this->encodeBranch($domainTree, $registerRoute);
         }
         $named = [];
         foreach ($router->getNamedRoutes() as $name => $route) {
@@ -297,33 +299,38 @@ final class CompiledRouteCache
     }
 
     /**
+     * Compact matcher branch: ['a', children]; a child route is its int ID and a child parameter is
+     * ['p', name, optional, default, branch]. decodeBranch() reverses it.
+     *
+     * @param array<array-key,mixed> $node
      * @param callable(RouteInterface):int $routeId
-     * @return array<string,mixed>
+     * @return array{0:'a',1:array<string,mixed>}
      */
-    private function encodeNode(mixed $node, callable $routeId): array {
+    private function encodeBranch(array $node, callable $routeId): array {
+        $children = [];
+        foreach ($node as $key => $child) {
+            $children[(string) $key] = $this->encodeNode($child, $routeId);
+        }
+        return ['a', $children];
+    }
+
+    /**
+     * @param callable(RouteInterface):int $routeId
+     * @return int|array{0:'a',1:array<string,mixed>}|array{0:'p',1:string,2:bool,3:?string,4:array{0:'a',1:array<string,mixed>}}
+     */
+    private function encodeNode(mixed $node, callable $routeId): int|array {
         if ($node instanceof RouteInterface) {
-            return ['type' => 'route', 'id' => $routeId($node)];
+            return $routeId($node);
         }
         if ($node instanceof RouteParameter) {
-            return [
-                'type' => 'parameter',
-                'name' => $node->name,
-                'optional' => $node->optional,
-                'default' => $node->default,
-                'routes' => $this->encodeNode($node->routes, $routeId),
-            ];
+            return ['p', $node->name, $node->optional, $node->default, $this->encodeBranch($node->routes, $routeId)];
         }
         if ( ! is_array($node)) {
             throw new RouteCacheCompilationException(
                 sprintf('Route cache encountered unsupported matcher node %s.', get_debug_type($node)),
             );
         }
-
-        $children = [];
-        foreach ($node as $key => $child) {
-            $children[(string) $key] = $this->encodeNode($child, $routeId);
-        }
-        return ['type' => 'array', 'children' => $children];
+        return $this->encodeBranch($node, $routeId);
     }
 
     /**
@@ -507,14 +514,19 @@ final class CompiledRouteCache
                     if ( ! is_array($metadata)) {
                         throw new UnexpectedValueException('Compiled route metadata is missing.');
                     }
-                    $route->restoreMeta($metadata);
+                    if ($metadata !== []) { // A route without metadata already reports [].
+                        $route->restoreMeta($metadata);
+                    }
                 }
                 if ( ! $route instanceof LocalizedRoute && ! $route instanceof AliasRoute) {
                     $sitemap = $definition['sitemap'] ?? null;
                     if ( ! is_array($sitemap)) {
                         throw new UnexpectedValueException('Compiled sitemap metadata is missing.');
                     }
-                    $route->restoreSitemapDefinition($sitemap);
+                    // A route without sitemap declarations exports only nulls; a fresh definition is identical.
+                    if ($sitemap !== self::UNDECLARED_SITEMAP) {
+                        $route->restoreSitemapDefinition($sitemap);
+                    }
                 }
                 foreach ($this->decodeArray($definition['middleware'] ?? []) as $dependency) {
                     $route->middleware($this->decodeDependency($dependency, $objects, $router, MiddlewareInterface::class));
@@ -553,23 +565,23 @@ final class CompiledRouteCache
                 }
                 $localized[(string) $locale] = $routes[$localizedId];
             }
-            $routes[$id]->restoreLocalization(
-                isset($definition['locale']) && is_string($definition['locale']) ? $definition['locale'] : null,
-                $localized,
-            );
+            $locale = isset($definition['locale']) && is_string($definition['locale']) ? $definition['locale'] : null;
+            $route = $routes[$id];
+            if ($localized === [] && $route->localizedRoutes === [] && $route->locale === $locale) {
+                continue; // Already in the restored state; most routes have no localization.
+            }
+            $route->restoreLocalization($locale, $localized);
         }
 
-        $tree = $this->decodeNode($data['tree'] ?? null, $routes);
-        if ( ! is_array($tree)) {
-            throw new UnexpectedValueException('The compiled route tree root must be an array.');
+        $routeDomains = [];
+        foreach ($routes as $id => $route) {
+            $routeDomains[$id] = $route->getDomain();
         }
-        $this->validateTreeDomain($tree, null);
+        $tree = $this->decodeBranch($data['tree'] ?? null, $routes, $routeDomains, null);
         $domainTrees = [];
         foreach ($this->decodeArray($data['domainTrees'] ?? null) as $domain => $definition) {
             $domain = $this->decodeDomain((string) $domain);
-            $domainTree = $this->decodeArrayNode($definition, $routes);
-            $this->validateTreeDomain($domainTree, $domain);
-            $domainTrees[$domain] = $domainTree;
+            $domainTrees[$domain] = $this->decodeBranch($definition, $routes, $routeDomains, $domain);
         }
         $domainAliases = [];
         foreach ($this->decodeArray($data['domainAliases'] ?? null) as $alias => $domain) {
@@ -597,25 +609,6 @@ final class CompiledRouteCache
             throw new UnexpectedValueException('A compiled domain must be a normalized hostname.');
         }
         return $domain;
-    }
-
-    private function validateTreeDomain(mixed $node, ?string $domain): void {
-        if ($node instanceof Route) {
-            if ($node->getDomain() !== $domain) {
-                throw new UnexpectedValueException('A compiled route belongs to a different domain tree.');
-            }
-            return;
-        }
-        if ($node instanceof RouteParameter) {
-            $this->validateTreeDomain($node->routes, $domain);
-            return;
-        }
-        if ( ! is_array($node)) {
-            throw new UnexpectedValueException('A compiled domain tree contains an invalid node.');
-        }
-        foreach ($node as $child) {
-            $this->validateTreeDomain($child, $domain);
-        }
     }
 
     /**
@@ -736,65 +729,41 @@ final class CompiledRouteCache
     }
 
     /**
+     * Rebuild one branch of the matcher tree (see encodeNode()) and check that each route belongs to the
+     * tree's domain, in one pass.
+     *
      * @param array<int,Route> $routes
-     * @return Route|RouteParameter|array<string,RouteNode>
-     */
-    private function decodeNode(mixed $definition, array $routes): mixed {
-        if ( ! is_array($definition)) {
-            throw new UnexpectedValueException('A compiled matcher node is invalid.');
-        }
-        return match ($definition['type'] ?? null) {
-            'route' => $this->decodeRouteNode($definition, $routes),
-            'parameter' => new RouteParameter(
-                $this->decodeString($definition['name'] ?? ''),
-                $this->decodeArrayNode($definition['routes'] ?? null, $routes),
-                optional: (bool) ($definition['optional'] ?? false),
-                default: isset($definition['default']) ? $this->decodeString($definition['default']) : null,
-            ),
-            'array' => $this->decodeArrayChildren($definition['children'] ?? null, $routes),
-            default => throw new UnexpectedValueException('Unknown compiled matcher node type.'),
-        };
-    }
-
-    /**
-     * @param array<array-key,mixed> $definition
-     * @param array<int,Route> $routes
-     */
-    private function decodeRouteNode(array $definition, array $routes): Route {
-        $id = $definition['id'] ?? null;
-        if ( ! is_int($id) || ! isset($routes[$id])) {
-            throw new UnexpectedValueException('A compiled matcher route ID is invalid.');
-        }
-        return $routes[$id];
-    }
-
-    /**
-     * @param array<int,Route> $routes
+     * @param array<int,?string> $routeDomains domain of each route, by route ID
      * @return array<string,RouteNode>
      */
-    private function decodeArrayNode(mixed $definition, array $routes): array {
-        $node = $this->decodeNode($definition, $routes);
-        if ( ! is_array($node)) {
-            throw new UnexpectedValueException('A compiled parameter child node must be an array.');
-        }
-        return $node;
-    }
-
-    /**
-     * @param array<int,Route> $routes
-     * @return array<string,RouteNode>
-     */
-    private function decodeArrayChildren(mixed $children, array $routes): array {
-        if ( ! is_array($children)) {
-            throw new UnexpectedValueException('Compiled matcher children must be an array.');
+    private function decodeBranch(mixed $node, array $routes, array $routeDomains, ?string $domain): array {
+        if ( ! is_array($node) || ($node[0] ?? null) !== 'a' || ! is_array($node[1] ?? null)) {
+            throw new UnexpectedValueException('A compiled matcher branch is invalid.');
         }
         $decoded = [];
-        foreach ($children as $key => $child) {
-            // RouteNode is the routing API's finite approximation of recursive matcher subtrees.
-            /** @var RouteNode $node */
-            $node = $this->decodeNode($child, $routes);
-            $decoded[(string) $key] = $node;
+        foreach ($node[1] as $key => $child) {
+            if (is_int($child)) {
+                if ( ! isset($routes[$child])) {
+                    throw new UnexpectedValueException('A compiled matcher route ID is invalid.');
+                }
+                if ($routeDomains[$child] !== $domain) {
+                    throw new UnexpectedValueException('A compiled route belongs to a different domain tree.');
+                }
+                $decoded[$key] = $routes[$child];
+                continue;
+            }
+            if (is_array($child) && ($child[0] ?? null) === 'p') {
+                $decoded[$key] = new RouteParameter(
+                    $this->decodeString($child[1] ?? null),
+                    $this->decodeBranch($child[4] ?? null, $routes, $routeDomains, $domain),
+                    optional: (bool) ($child[2] ?? false),
+                    default: isset($child[3]) ? $this->decodeString($child[3]) : null,
+                );
+                continue;
+            }
+            $decoded[$key] = $this->decodeBranch($child, $routes, $routeDomains, $domain);
         }
+        /** @phpstan-ignore return.type (RouteNode is the routing API's finite approximation of recursive subtrees) */
         return $decoded;
     }
 

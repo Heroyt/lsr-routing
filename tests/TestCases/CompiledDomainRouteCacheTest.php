@@ -111,10 +111,7 @@ final class CompiledDomainRouteCacheTest extends TestCase
                 unset($data['domainAliases']);
                 break;
             case 'invalid-route-reference':
-                $data['domainTrees']['primary.example'] = [
-                    'type' => 'array',
-                    'children' => ['missing' => ['type' => 'route', 'id' => -1]],
-                ];
+                $data['domainTrees']['primary.example'] = ['a', ['missing' => -1]];
                 break;
             case 'localized-domain-mismatch':
                 foreach ($data['routes'] as &$definition) {
