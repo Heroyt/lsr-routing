@@ -818,7 +818,6 @@ class Router
             return $route;
         }
         if ($options !== null) {
-            assert($allowed !== []);
             $params = $optionsParams;
             return OptionsRoute::createFallback(array_values($allowed), $options->getPath(), $options->getReadable());
         }
