@@ -51,7 +51,7 @@
     "lsr/helpers": "^0.3.0",
     "lsr/request": "^0.3.0",
     "nette/di": "^3.2",
-    "laravel/serializable-closure": "^2.0"
+    "laravel/serializable-closure": "^2.1"
   },
   "extra": {
     "branch-alias": {

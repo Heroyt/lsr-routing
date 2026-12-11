@@ -468,13 +468,30 @@ final class CompiledRouteCache
     }
 
     private function serializeValue(mixed $value): string {
-        set_error_handler(
-            static function (int $severity, string $message, string $file, int $line): never {
-                throw new ErrorException($message, 0, $severity, $file, $line);
+        return $this->failOnErrors(static fn (): string => serialize($value));
+    }
+
+    /**
+     * Run $callback with every PHP error turned into an exception, except deprecations: those go to the error handler
+     * that was active before (or PHP's own), because a dependency using an API that a newer PHP deprecates must not
+     * make the route cache fail.
+     *
+     * @template T
+     * @param callable(): T $callback
+     * @return T
+     */
+    private function failOnErrors(callable $callback): mixed {
+        $previous = null;
+        $previous = set_error_handler(
+            static function (int $severity, string $message, string $file, int $line) use (&$previous): bool {
+                if ($severity !== E_DEPRECATED && $severity !== E_USER_DEPRECATED) {
+                    throw new ErrorException($message, 0, $severity, $file, $line);
+                }
+                return $previous !== null && $previous($severity, $message, $file, $line) !== false;
             },
         );
         try {
-            return serialize($value);
+            return $callback();
         } finally {
             restore_error_handler();
         }
@@ -644,7 +661,7 @@ final class CompiledRouteCache
             if (
                 ! is_string($definition['path'] ?? null)
                 || ! is_string($definition['name'] ?? '')
-                || ( ! is_string($definition['locale'] ?? '') && $definition['locale'] !== null)
+                || ! is_string($definition['locale'] ?? '')
             ) {
                 throw new UnexpectedValueException('A compiled route field must be a string.');
             }
@@ -931,16 +948,7 @@ final class CompiledRouteCache
         if ( ! is_string($payload)) {
             throw new UnexpectedValueException('The compiled route object pool is missing.');
         }
-        set_error_handler(
-            static function (int $severity, string $message, string $file, int $line): never {
-                throw new ErrorException($message, 0, $severity, $file, $line);
-            },
-        );
-        try {
-            $objects = unserialize($payload, ['allowed_classes' => true]);
-        } finally {
-            restore_error_handler();
-        }
+        $objects = $this->failOnErrors(static fn (): mixed => unserialize($payload, ['allowed_classes' => true]));
         if ( ! is_array($objects) || ! array_is_list($objects)) {
             throw new UnexpectedValueException('The compiled route object pool is invalid.');
         }

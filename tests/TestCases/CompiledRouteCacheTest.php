@@ -10,6 +10,7 @@ use Lsr\Core\Routing\Interfaces\ServiceResolverInterface;
 use Lsr\Core\Routing\Route;
 use Lsr\Core\Routing\Router;
 use Lsr\Core\Routing\ServiceReference;
+use Lsr\Core\Routing\Tests\Mockup\DeprecatingMiddleware;
 use Lsr\Core\Routing\Tests\Mockup\NamedMiddleware;
 use Lsr\Core\Routing\Tests\Mockup\NamedValidator;
 use Lsr\Core\Routing\Tests\Mockup\UnserializableMiddleware;
@@ -129,6 +130,35 @@ final class CompiledRouteCacheTest extends TestCase
         $router = new Router([$directory], compiledRouteCache: $cache);
         $router->setup();
         self::assertNotNull($router->getRouteByName('second-cache-route'));
+    }
+
+    public function test_deprecations_in_route_dependencies_do_not_disable_the_cache(): void {
+        $source = ROOT . 'routes/deprecating-routes.php';
+        $cacheFile = $this->temporaryFile('deprecating.php');
+        $cache = new CompiledRouteCache($cacheFile, routeSources: [$source]);
+
+        $deprecations = 0;
+        set_error_handler(
+            static function () use (&$deprecations): bool {
+                $deprecations++;
+                return true;
+            },
+            E_USER_DEPRECATED,
+        );
+        try {
+            (new Router([$source], compiledRouteCache: $cache))->setup();
+            self::assertFileExists($cacheFile);
+            self::assertFileDoesNotExist($cacheFile . '.failed');
+
+            $cachedRouter = new Router([$source], compiledRouteCache: $cache);
+            $cachedRouter->setup();
+            $middleware = $cachedRouter->getRouteByName('deprecating')?->getMiddleware()[0] ?? null;
+        } finally {
+            restore_error_handler();
+        }
+        self::assertGreaterThan(0, $deprecations, 'The deprecations reach the normal error handler.');
+        self::assertInstanceOf(DeprecatingMiddleware::class, $middleware);
+        self::assertSame('deprecating', $middleware->name);
     }
 
     public function test_automatic_compilation_falls_back_for_unserializable_middleware(): void {

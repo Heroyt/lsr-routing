@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.1
+
+### Fixed
+
+- PHP 8.6: the compiled route cache no longer fails when a route dependency calls an API that PHP deprecates. Deprecations raised while (un)serializing route dependencies are passed to the application's error handler (or PHP's own) instead of aborting the compilation. On PHP 8.6 this made every route with a closure handler fall back to live routes, because `laravel/serializable-closure` below 2.1 calls the deprecated `spl_object_hash()`.
+
+### Changed
+
+- Requires `laravel/serializable-closure ^2.1`, the first release that supports PHP 8.6.
+
 ## 0.6.0
 
 Applications on `^0.5` do not receive this release; widen the constraint to `^0.6` to adopt it.
