@@ -50,6 +50,8 @@ final class CompiledRouteCache
     ];
     /** Suffix of the file recording a failed compilation; Router::setup() checks for it before compiling. */
     private const string FAILURE_SUFFIX = '.failed';
+    /** Suffix of the per-writer temporary file a cache is written to before it is renamed into place. */
+    private const string TEMPORARY_SUFFIX = '.tmp';
     /** Sitemap export of a route without sitemap declarations (SitemapDefinition::export() key order). */
     private const array UNDECLARED_SITEMAP = ['included' => null, 'name' => null, 'priority' => null, 'changefreq' => null];
     /** @var array<class-string<Route>,ReflectionClass<Route>> */
@@ -127,7 +129,8 @@ final class CompiledRouteCache
         }
 
         try {
-            foreach ([$this->file, $this->file . '.tmp', $this->file . self::FAILURE_SUFFIX] as $file) {
+            $stale = glob($this->file . '.*' . self::TEMPORARY_SUFFIX) ?: [];
+            foreach ([$this->file, $this->file . '.tmp', $this->file . self::FAILURE_SUFFIX, ...$stale] as $file) {
                 if (is_file($file) && ! unlink($file)) {
                     throw new RouteCacheCompilationException(sprintf('Unable to remove route cache file "%s".', $file));
                 }
@@ -151,10 +154,15 @@ final class CompiledRouteCache
             'error' => $exception->getMessage(),
         ];
         $marker = $this->file . self::FAILURE_SUFFIX;
-        @file_put_contents($marker, "<?php\n\ndeclare(strict_types=1);\n\nreturn " . var_export($record, true) . ";\n", LOCK_EX);
-        if (function_exists('opcache_invalidate')) {
-            @opcache_invalidate($marker, true);
+        $temporary = $this->temporaryFileName();
+        $contents = "<?php\n\ndeclare(strict_types=1);\n\nreturn " . var_export($record, true) . ";\n";
+        if (@file_put_contents($temporary, $contents) === strlen($contents) && @rename($temporary, $marker)) {
+            if (function_exists('opcache_invalidate')) {
+                @opcache_invalidate($marker, true);
+            }
+            return;
         }
+        @unlink($temporary);
     }
 
     /**
@@ -999,9 +1007,7 @@ final class CompiledRouteCache
 
     private function writeAtomically(string $contents): void {
         $directory = dirname($this->file);
-        if ( ! is_dir($directory) && ! mkdir($directory, 0775, true) && ! is_dir($directory)) {
-            throw new RouteCacheCompilationException(sprintf('Unable to create route cache directory "%s".', $directory));
-        }
+        $this->ensureDirectory($directory);
 
         $lockFile = $this->file . '.lock';
         $lock = fopen($lockFile, 'c+b');
@@ -1012,7 +1018,7 @@ final class CompiledRouteCache
             throw new RouteCacheCompilationException(sprintf('Unable to lock route cache "%s".', $this->file));
         }
 
-        $temporaryFile = $this->file . '.tmp';
+        $temporaryFile = $this->temporaryFileName();
         try {
             $bytes = file_put_contents($temporaryFile, $contents);
             if ($bytes !== strlen($contents)) {
@@ -1041,5 +1047,42 @@ final class CompiledRouteCache
             flock($lock, LOCK_UN);
             fclose($lock);
         }
+    }
+
+    /**
+     * Create the cache directory, tolerating another worker creating it concurrently.
+     *
+     * `mkdir()` raises a warning when the directory appears between the `is_dir()` check and the call. `@` would not
+     * stop an application error handler that ignores the silence operator (and logs it), so the warning is captured by
+     * a handler of its own and the outcome is verified instead.
+     */
+    private function ensureDirectory(string $directory): void {
+        if (is_dir($directory)) {
+            return;
+        }
+        $reason = null;
+        set_error_handler(static function (int $severity, string $message) use (&$reason): bool {
+            $reason = $message;
+            return true;
+        }, E_WARNING);
+        try {
+            $created = mkdir($directory, 0775, true);
+        } finally {
+            restore_error_handler();
+        }
+        if ($created || is_dir($directory)) {
+            return;
+        }
+        throw new RouteCacheCompilationException(
+            sprintf('Unable to create route cache directory "%s"%s.', $directory, $reason === null ? '' : ': ' . $reason),
+        );
+    }
+
+    /**
+     * A per-writer temporary name in the cache directory, so `rename()` stays on one filesystem and writers never
+     * share a half-written file.
+     */
+    private function temporaryFileName(): string {
+        return $this->file . '.' . bin2hex(random_bytes(6)) . self::TEMPORARY_SUFFIX;
     }
 }
