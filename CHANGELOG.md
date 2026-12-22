@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.2
+
+### Fixed
+
+- The compiled route cache no longer logs `mkdir(): File exists` when several workers (for example RoadRunner workers) compile it into a directory that does not exist yet. Losing the `mkdir()` race is now harmless: the directory is re-checked and the warning is not raised.
+- The cache file and the `<file>.failed` marker are written to a unique temporary file next to the target and moved into place with `rename()`, so concurrent writers never share a temporary file and readers never see a partial file. `clear()` also removes leftover temporary files.
+
 ## 0.6.1
 
 ### Fixed

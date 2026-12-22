@@ -227,6 +227,93 @@ final class CompiledRouteCacheTest extends TestCase
         self::assertSame(2, UnserializableMiddleware::$serializeAttempts);
     }
 
+    public function test_compiling_tolerates_the_cache_directory_appearing_during_mkdir(): void {
+        $source = ROOT . 'routes/compiled-routes.php';
+        $directory = $this->temporaryDirectory() . '/cache';
+        $cacheFile = $directory . '/routes.php';
+        $cache = new CompiledRouteCache($cacheFile, routeSources: [$source]);
+        $router = new Router([$source], compiledRouteCache: $cache);
+        $warnings = [];
+        set_error_handler(static function (int $severity, string $message) use (&$warnings): bool {
+            $warnings[] = $message;
+            return true;
+        });
+        // Another worker creates the directory between the is_dir() check and mkdir().
+        $GLOBALS['lsr-route-cache-race'] = $directory;
+        try {
+            $router->setup();
+        } finally {
+            restore_error_handler();
+            $raceConsumed = ! isset($GLOBALS['lsr-route-cache-race']);
+            unset($GLOBALS['lsr-route-cache-race']);
+            $this->removeDirectory($directory);
+        }
+
+        self::assertTrue($raceConsumed, 'The simulated race must have been triggered.');
+        self::assertSame([], $warnings, 'Losing the mkdir() race must not log "File exists".');
+    }
+
+    public function test_concurrent_compilers_share_one_cache_without_warnings_or_leftovers(): void {
+        $directory = $this->temporaryDirectory();
+        $source = $directory . '/routes.src.php';
+        file_put_contents($source, $this->routeSource('concurrent-route', '/concurrent-route'));
+        $cacheDirectory = $directory . '/missing/cache';
+        $cacheFile = $cacheDirectory . '/routes.php';
+        $startFile = $directory . '/start';
+        $script = ROOT . 'src/compile-route-cache-worker.php';
+
+        $processes = [];
+        $pipes = [];
+        for ($i = 0; $i < 8; $i++) {
+            $process = proc_open(
+                [PHP_BINARY, $script, $cacheFile, $source, $startFile],
+                [1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes[$i],
+            );
+            self::assertIsResource($process);
+            $processes[$i] = $process;
+        }
+        // Workers poll for the start file once they are bootstrapped; give them time to reach the barrier.
+        usleep(500_000);
+        touch($startFile);
+
+        $failures = [];
+        foreach ($processes as $i => $process) {
+            $output = stream_get_contents($pipes[$i][1]) . stream_get_contents($pipes[$i][2]);
+            fclose($pipes[$i][1]);
+            fclose($pipes[$i][2]);
+            $code = proc_close($process);
+            if ($code !== 0) {
+                $failures[] = sprintf('worker %d exited %d: %s', $i, $code, trim($output));
+            }
+        }
+
+        try {
+            self::assertSame([], $failures);
+            self::assertSame(['.', '..', 'routes.php', 'routes.php.lock'], scandir($cacheDirectory));
+            $cache = new CompiledRouteCache($cacheFile, routeSources: [$source]);
+            $cachedRouter = new Router([$source], compiledRouteCache: $cache);
+            self::assertTrue($cache->load($cachedRouter));
+            self::assertNotNull($cachedRouter->getRouteByName('concurrent-route'));
+        } finally {
+            Router::$availableRoutes = [];
+            Router::$namedRoutes = [];
+            $this->removeDirectory($cacheDirectory);
+            @rmdir(dirname($cacheDirectory));
+            @unlink($source);
+            @unlink($startFile);
+        }
+    }
+
+    private function removeDirectory(string $directory): void {
+        foreach (glob($directory . '/{,.}*', GLOB_BRACE) ?: [] as $file) {
+            if (is_file($file)) {
+                unlink($file);
+            }
+        }
+        @rmdir($directory);
+    }
+
     private function temporaryFile(string $name): string {
         $directory = $this->temporaryDirectory();
         $file = $directory . '/' . $name;
