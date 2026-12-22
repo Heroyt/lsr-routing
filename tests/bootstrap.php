@@ -36,6 +36,7 @@ foreach (array_merge(glob(TMP_DIR . '*.php'), glob(TMP_DIR . 'di/*')) as $file) 
 }
 
 require_once ROOT . '../vendor/autoload.php';
+require_once ROOT . 'src/RouteCacheRaceHooks.php';
 
 file_put_contents(
     ROOT . 'routes/test.php',
